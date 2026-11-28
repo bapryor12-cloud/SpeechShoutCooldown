@@ -46,6 +46,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path package/SKSE/Plugins | Out-Null
+          Copy-Item data/SKSE/Plugins/SpeechShoutCooldown.ini package/SKSE/Plugins/
           Copy-Item build/Release/SpeechShoutCooldown.dll package/SKSE/Plugins/
           if (Test-Path build/Release/SpeechShoutCooldown.pdb) { Copy-Item build/Release/SpeechShoutCooldown.pdb package/SKSE/Plugins/ }
 

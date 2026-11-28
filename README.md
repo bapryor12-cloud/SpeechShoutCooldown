@@ -16,11 +16,18 @@ An SKSE plugin for Skyrim SE/AE. Your Speech skill decides how many shouts you c
 
 The shout meter always shows what applies to the shout you have equipped: its own remaining cooldown, or the wait for the pool, whichever is longer.
 
+## On screen
+
+- **Compass shout meter:** it works as in vanilla, showing how long until you can use the shout you have equipped. It turns **red while the pool is at or over the threshold,** and back to blue once it drops below.
+- **Cooldown rings:** a row of rings sits just under the compass, one for every shout cooling down. Each ring empties as that shout's own cooldown runs out and shows the shout's initials and seconds left. The rings turn red while the pool is locked. They're drawn with ImGui and hidden in menus.
+
 ## Settings
 
 `SKSE/Plugins/SpeechShoutCooldown.ini`:
 - `fSecondsPerSpeechPoint`: threshold size per Speech point (default 1.0)
 - `bIncludeFortifySpeech`: whether Fortify Speech counts (default 1)
+- `bTintCompassMeter`, `bShowOverlay`: turn the red tint and the rings on or off
+- `fOverlayX`, `fOverlayY`, `fOverlayScale`: where the rings sit and how big they are
 
 ## Requirements
 

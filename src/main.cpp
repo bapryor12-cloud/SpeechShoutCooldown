@@ -16,6 +16,14 @@
 // cooldown, or the wait until the pool drops below the threshold, whichever is
 // longer. When the game raises the timer on its own, a shout was just used,
 // and the new value is that shout's full cooldown.
+//
+// On screen:
+//  - The vanilla shout meter on the compass keeps showing that timer, tinted
+//    red while the pool is at or over the threshold and blue below it.
+//  - An ImGui overlay under the compass shows a ring for every shout on its
+//    own cooldown (see Overlay.cpp).
+
+#include "Overlay.h"
 
 namespace
 {
@@ -27,11 +35,20 @@ namespace
 	{
 		float secondsPerSpeechPoint = 1.0f;
 		bool  includeFortify = true;
+		bool  overlay = true;
+		bool  tintMeter = true;
+		Overlay::Layout layout;
 	};
 	Settings g_settings;
 
 	// Main-thread state.
-	std::unordered_map<RE::FormID, float>   g_cooldowns;  // shout -> seconds left on its own cooldown
+	struct Cooldown
+	{
+		float left;  // seconds left on the shout's own cooldown
+		float full;  // its full cooldown
+	};
+	std::unordered_map<RE::FormID, Cooldown> g_cooldowns;
+	std::optional<bool>                      g_meterRed;  // the tint last applied to the compass meter
 	float                                   g_lastWritten = 0.0f;
 	std::chrono::steady_clock::time_point   g_lastTick{};
 	std::atomic<bool>                       g_resync = true;  // after a load, adopt the timer as it is
@@ -68,9 +85,16 @@ namespace
 			return;
 		}
 		float includeFortify = 1.0f;
+		float overlay = 1.0f;
+		float tintMeter = 1.0f;
 		const std::map<std::string, float*> keys{
 			{ "fSecondsPerSpeechPoint", &g_settings.secondsPerSpeechPoint },
 			{ "bIncludeFortifySpeech", &includeFortify },
+			{ "bShowOverlay", &overlay },
+			{ "bTintCompassMeter", &tintMeter },
+			{ "fOverlayX", &g_settings.layout.x },
+			{ "fOverlayY", &g_settings.layout.y },
+			{ "fOverlayScale", &g_settings.layout.scale },
 		};
 		std::string line;
 		while (std::getline(file, line)) {
@@ -91,6 +115,9 @@ namespace
 		}
 		g_settings.secondsPerSpeechPoint = std::max(g_settings.secondsPerSpeechPoint, 0.0f);
 		g_settings.includeFortify = includeFortify != 0.0f;
+		g_settings.overlay = overlay != 0.0f;
+		g_settings.tintMeter = tintMeter != 0.0f;
+		g_settings.layout.scale = std::clamp(g_settings.layout.scale, 0.25f, 4.0f);
 		spdlog::info("Threshold: {} s per Speech point ({})", g_settings.secondsPerSpeechPoint,
 			g_settings.includeFortify ? "Fortify Speech counts" : "base skill only");
 	}
@@ -121,9 +148,9 @@ namespace
 	{
 		std::vector<float> left;
 		float              total = 0.0f;
-		for (const auto& [shout, seconds] : g_cooldowns) {
-			left.push_back(seconds);
-			total += seconds;
+		for (const auto& [shout, cooldown] : g_cooldowns) {
+			left.push_back(cooldown.left);
+			total += cooldown.left;
 		}
 		if (total < a_threshold) {
 			return 0.0f;
@@ -142,6 +169,35 @@ namespace
 			elapsed = left[i];
 		}
 		return elapsed;
+	}
+
+	// Tints the vanilla shout meter on the compass red (pool over the threshold) or back to normal.
+	void TintMeter(bool a_red)
+	{
+		if (g_meterRed == a_red) {
+			return;
+		}
+		g_meterRed = a_red;
+		SKSE::GetTaskInterface()->AddUITask([a_red]() {
+			auto hud = RE::UI::GetSingleton()->GetMenu(RE::HUDMenu::MENU_NAME);
+			if (!hud || !hud->uiMovie) {
+				return;
+			}
+			RE::GFxValue meter;
+			if (!hud->uiMovie->GetVariable(&meter, "_root.HUDMovieBaseInstance.CompassShoutMeterHolder.ShoutMeterInstance")) {
+				return;
+			}
+			RE::GRenderer::Cxform cx;
+			cx.SetIdentity();
+			if (a_red) {
+				using C = RE::GRenderer::Cxform;
+				cx.matrix[C::kR][C::kMult] = 1.0f;
+				cx.matrix[C::kG][C::kMult] = 0.25f;
+				cx.matrix[C::kB][C::kMult] = 0.2f;
+				cx.matrix[C::kR][C::kAdd] = 70.0f;
+			}
+			meter.SetCxform(cx);
+		});
 	}
 
 	void Tick()
@@ -166,7 +222,7 @@ namespace
 		if (g_resync.exchange(false)) {
 			g_cooldowns.clear();
 			if (equipped && *timer > 0.0f) {
-				g_cooldowns[equipped] = *timer;
+				g_cooldowns[equipped] = { *timer, *timer };
 			}
 			g_lastWritten = *timer;
 			return;
@@ -174,32 +230,50 @@ namespace
 
 		// The game raised the timer itself: the equipped shout was just used.
 		if (*timer > g_lastWritten + kNewShoutJump && equipped) {
-			g_cooldowns[equipped] = *timer;
+			g_cooldowns[equipped] = { *timer, *timer };
 			spdlog::info("Shouted {:08X}: own cooldown {:.1f}s", equipped, *timer);
 		}
 
 		for (auto it = g_cooldowns.begin(); it != g_cooldowns.end();) {
-			it->second -= dt;
-			it = it->second <= 0.0f ? g_cooldowns.erase(it) : std::next(it);
+			it->second.left -= dt;
+			it = it->second.left <= 0.0f ? g_cooldowns.erase(it) : std::next(it);
 		}
 
 		float own = 0.0f;
 		if (auto it = g_cooldowns.find(equipped); it != g_cooldowns.end()) {
-			own = it->second;
+			own = it->second.left;
 		}
-		*timer = std::max(own, TimeUntilBelow(Threshold(player)));
+		const float poolWait = TimeUntilBelow(Threshold(player));
+		*timer = std::max(own, poolWait);
 		g_lastWritten = *timer;
+
+		if (g_settings.tintMeter) {
+			TintMeter(poolWait > 0.0f);
+		}
+		if (g_settings.overlay) {
+			std::vector<Overlay::Item> items;
+			for (const auto& [shout, cooldown] : g_cooldowns) {
+				auto form = RE::TESForm::LookupByID(shout);
+				items.push_back({ form ? form->GetName() : "?", cooldown.left, cooldown.full });
+			}
+			std::ranges::sort(items, {}, &Overlay::Item::name);
+			Overlay::Publish(std::move(items), poolWait > 0.0f, !RE::UI::GetSingleton()->GameIsPaused());
+		}
 	}
 
 	void OnMessage(SKSE::MessagingInterface::Message* a_msg)
 	{
 		if (a_msg->type == SKSE::MessagingInterface::kPostLoadGame || a_msg->type == SKSE::MessagingInterface::kNewGame) {
 			g_resync = true;
+			g_meterRed.reset();  // a new HUD movie starts untinted
 		}
 		if (a_msg->type != SKSE::MessagingInterface::kDataLoaded) {
 			return;
 		}
 		LoadSettings();
+		if (g_settings.overlay) {
+			Overlay::Install(g_settings.layout);
+		}
 		std::thread([]() {
 			for (;;) {
 				std::this_thread::sleep_for(kInterval);
